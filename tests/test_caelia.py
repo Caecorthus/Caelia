@@ -96,6 +96,42 @@ class CaeliaTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("仅 OP", (await self.send("/addadmin 10002"))[0])
         self.assertIn("最后一位", (await self.send("/delop 10001", "first"))[0])
 
+    async def test_op_looks_up_only_the_number_bound_in_this_group(self):
+        self.servers.roles.bootstrap("10001", admin_id("one", "first"))
+        other = admin_id("two", "member")
+        await self.send("/id", group="two")
+        await self.send(f"/addadmin 10002 {other}", "first")
+        self.assertIn("本群暂无", (await self.send("/id 10002", "first"))[0])
+        own, = await self.send("/id")
+        local = admin_id("one", "member")
+        self.assertIn(local, own)
+        await self.send(f"/addadmin 10002 {local}", "first")
+        self.servers = Servers(self.path)
+        result, = await self.send("/id 10002", "first")
+        self.assertIn(local, result)
+        self.assertNotIn(other, result)
+        self.assertIn("用法", (await self.send("/id 10002 10003", "first"))[0])
+
+    async def test_id_lookup_requires_op_even_for_admins(self):
+        self.servers.roles.bootstrap("10001", admin_id("one", "first"))
+        await self.send("/id", "first")
+        await self.send(f"/addadmin 10002 {admin_id('one', 'second')}", "first")
+        for member in ("member", "second"):
+            denial, = await self.send("/id 10001", member)
+            self.assertIn("仅 OP", denial)
+            self.assertNotIn(admin_id("one", "first"), denial)
+
+    async def test_lookup_returns_local_id_not_union_id_for_a_known_user(self):
+        self.servers.roles.bootstrap("10001", admin_id("one", "first"))
+        await self.send(f"/addadmin 10002 {admin_id('two', 'member')}", "first")
+        for group in ("two", "one"):
+            event = message("/id", group=group)
+            event["author"]["union_openid"] = "shared"
+            await reply(self.servers, self.admins, event)
+        result, = await self.send("/id 10002", "first")
+        self.assertIn(admin_id("one", "member"), result)
+        self.assertNotIn(admin_id("union", "shared"), result)
+
     async def test_union_only_links_the_same_platform_identity(self):
         self.servers.roles.bootstrap("10001", admin_id("one", "first"))
         for group, member in (("one", "first"), ("two", "other")):

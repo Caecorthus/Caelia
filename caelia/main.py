@@ -13,7 +13,7 @@ from qqbot_agent_sdk import (
 from qqbot_agent_sdk.dto import RichMediaMessage
 
 from .panel import Panel
-from .roles import ROLE_COMMANDS, admin_id
+from .roles import ROLE_COMMANDS
 from .servers import Servers
 
 MAX_COMMAND_CHARS = 320
@@ -39,7 +39,7 @@ async def reply(servers: Servers, admins: set[str], event: dict) -> list[str | P
     if not group or not member:
         return []
     response = await asyncio.to_thread(
-        servers.roles.authorize, admin_id(group, member), author.get("union_openid"), command, args, admins
+        servers.roles.authorize, group, member, author.get("union_openid"), command, args, admins
     )
     if response is not None:
         return [response]

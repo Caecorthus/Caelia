@@ -21,6 +21,9 @@ class Roles:
             db.executescript(
                 "CREATE TABLE IF NOT EXISTS identities (identity TEXT PRIMARY KEY, qq TEXT NOT NULL);"
                 "CREATE TABLE IF NOT EXISTS roles (qq TEXT, role TEXT, PRIMARY KEY(qq, role));"
+                "CREATE TABLE IF NOT EXISTS group_ids ("
+                "group_id TEXT NOT NULL, identity TEXT NOT NULL, local_id TEXT NOT NULL, "
+                "PRIMARY KEY(group_id, identity));"
             )
 
     def bootstrap(self, qq: str, identity: str) -> None:
@@ -33,7 +36,10 @@ class Roles:
             db.execute("INSERT INTO identities VALUES (?, ?)", (identity, qq))
             db.execute("INSERT INTO roles VALUES (?, 'op')", (qq,))
 
-    def authorize(self, local: str, union: str | None, command: str, args: list[str], admins: set[str]) -> str | None:
+    def authorize(
+        self, group: str, member: str, union: str | None, command: str, args: list[str], admins: set[str]
+    ) -> str | None:
+        local = admin_id(group, member)
         identity = admin_id("union", union) if union else local
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -48,7 +54,16 @@ class Roles:
                 if union:
                     db.execute("INSERT OR IGNORE INTO identities VALUES (?, ?)", (identity, qq))
                 roles = {row[0] for row in db.execute("SELECT role FROM roles WHERE qq = ?", (qq,))}
+            if accounts or (command == "/id" and not args) or command in ("/addserver", "/delserver"):
+                db.execute(
+                    "INSERT OR REPLACE INTO group_ids (group_id, identity, local_id) VALUES (?, ?, ?)",
+                    (group, identity, local),
+                )
             if command == "/id":
+                if args:
+                    if "op" not in roles:
+                        return "仅 OP 可以查询他人的本群授权编号。"
+                    return lookup_group_id(db, group, args)
                 label = "OP" if "op" in roles else "管理员" if roles or local in admins else "成员"
                 scope = "跨群" if union else "本群"
                 return f"Caelia · {label}\n{scope}授权编号：{identity}"
@@ -59,6 +74,21 @@ class Roles:
             if not roles and local not in admins:
                 return f"仅限已授权的管理员和 OP。\n你的授权编号：{identity}"
             return None
+
+
+def lookup_group_id(db: sqlite3.Connection, group: str, args: list[str]) -> str:
+    if len(args) != 1 or not QQ_NUMBER.fullmatch(args[0]):
+        return "用法：/id <QQ号>"
+    rows = db.execute(
+        "SELECT DISTINCT local_id FROM group_ids JOIN identities USING (identity) "
+        "WHERE group_id = ? AND qq = ? LIMIT 2",
+        (group, args[0]),
+    ).fetchall()
+    if not rows:
+        return "本群暂无该 QQ 号的绑定记录。请让对方在本群发送 /id，首次授权还需 OP 核实绑定。"
+    if len(rows) > 1:
+        return "本群有多个编号绑定了该 QQ 号，请让对方发送 /id 核实。"
+    return f"QQ：{args[0]}\n本群授权编号：{rows[0][0]}"
 
 
 def change_role(db: sqlite3.Connection, command: str, args: list[str]) -> str:
