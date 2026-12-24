@@ -1,82 +1,123 @@
 import asyncio
-import json
+import hashlib
 import logging
 import os
+import re
 import sqlite3
 from pathlib import Path
 
-from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed, InvalidHandshake
+import httpx
+from qqbot_agent_sdk import MessageToCreate, QQApiClient, QQWebSocket, WSCallbacks
 
 from .servers import Servers
 
-RECONNECT_SECONDS = 5
 MAX_COMMAND_CHARS = 320
+GATEWAY_TIMEOUT_SECONDS = 90
 
 
-def command_text(event: dict) -> str:
-    if event.get("post_type") != "message" or event.get("message_type") != "group":
-        return ""
-    if not event.get("group_id") or event.get("user_id") == event.get("self_id"):
-        return ""
-    segments = event["message"]
-    if segments and segments[0]["type"] == "at" and str(segments[0]["data"]["qq"]) == str(event["self_id"]):
-        segments = segments[1:]
-    if any(segment["type"] != "text" for segment in segments):
-        return ""
-    return "".join(segment["data"]["text"] for segment in segments).strip()
+def admin_id(group: str, member: str) -> str:
+    # Public identifier only. Grants come exclusively from the operator's allowlist.
+    return hashlib.sha256(f"{group}:{member}".encode()).hexdigest()[:20]
 
 
-async def reply(servers: Servers, event: dict) -> list[str]:
-    text = command_text(event)
+async def reply(servers: Servers, admins: set[str], event: dict) -> list[str]:
+    text = event.get("content", "").strip()
     if not text.startswith("/") or len(text) > MAX_COMMAND_CHARS:
         return []
-    first, *args = text.split()
-    command = first[1:]
-    group = str(event["group_id"])
-    if command == "server":
+    command, *args = text.split()
+    group = event["group_openid"]
+    if command == "/server":
         return ["用法：/server"] if args else await servers.report(group)
-    if command in ("addserver", "delserver"):
-        role = event["sender"].get("role", "member")
-        return [await servers.manage(group, role, command, args)]
-    return []
+    if command not in ("/addserver", "/delserver"):
+        return []
+    member = event["author"]["member_openid"]
+    if not group or not member:
+        return []
+    identity = admin_id(group, member)
+    if identity not in admins:
+        return [f"仅限本群已授权的管理员。\n你的本群授权编号：{identity}"]
+    return [await servers.manage(group, command[1:], args)]
 
 
-async def handle(socket, servers: Servers, event: dict) -> None:
-    if event.get("status") == "failed":
-        logging.warning("OneBot 请求失败，返回码 %s", event.get("retcode"))
+async def handle(api: QQApiClient, servers: Servers, admins: set[str], event_type: str, event: dict) -> None:
+    if event_type != "GROUP_AT_MESSAGE_CREATE" or not event.get("id") or not event.get("group_openid"):
         return
     try:
-        pages = await reply(servers, event)
+        pages = await reply(servers, admins, event)
+    except (KeyError, TypeError, AttributeError):
+        logging.warning("忽略字段不完整的群事件")
+        return
     except sqlite3.Error:
         logging.exception("无法读写服务器列表")
         pages = ["暂时无法读写服务器列表，请稍后再试。"]
-    for page in pages:
-        await socket.send(json.dumps({
-            "action": "send_group_msg",
-            "params": {
-                "group_id": event["group_id"],
-                "message": [{"type": "text", "data": {"text": page}}],
-            },
-        }, ensure_ascii=False))
-
-
-async def run(servers: Servers, url: str, token: str) -> None:
-    headers = {"Authorization": f"Bearer {token}"}
-    while True:
+    for seq, page in enumerate(pages, start=1):
+        message = MessageToCreate(content=page, msg_id=event["id"], msg_seq=seq)
         try:
-            async with connect(url, additional_headers=headers, proxy=None) as socket:
-                logging.info("已连接 OneBot")
-                async for message in socket:
-                    try:
-                        await handle(socket, servers, json.loads(message))
-                    except (KeyError, ValueError, TypeError):
-                        logging.warning("已忽略格式异常的 OneBot 事件")
-        except (OSError, InvalidHandshake, ConnectionClosed) as exc:
-            logging.warning("等待 OneBot 连接：%s", type(exc).__name__)
-        await asyncio.sleep(RECONNECT_SECONDS)
+            await api.post_group_message(event["group_openid"], message)
+        except (RuntimeError, httpx.HTTPError):
+            logging.error("QQ 群回复失败，请检查消息 URL 配置、平台权限和网络")
+            return
+
+
+async def listen(api: QQApiClient, servers: Servers, admins: set[str]) -> None:
+    loop = asyncio.get_running_loop()
+    ready = asyncio.Event()
+    failed = asyncio.Event()
+    session = (None, None)
+
+    def set_session(session_id, seq):
+        nonlocal session
+        session = (session_id, seq)
+
+    def connected():
+        logging.info("已连接 QQ 开放平台")
+        loop.call_soon_threadsafe(ready.set)
+
+    def fatal(code, reason):
+        logging.error("QQ 网关中断：%s", code)
+        loop.call_soon_threadsafe(failed.set)
+        loop.call_soon_threadsafe(ready.set)
+
+    gateway = QQWebSocket(WSCallbacks(
+        on_message_event=lambda kind, data: handle(api, servers, admins, kind, data),
+        on_connected=connected,
+        on_disconnected=lambda: logging.warning("QQ 网关断开，等待重连"),
+        on_fatal_error=fatal,
+        get_token=api.ensure_token_sync,
+        clear_token=api.clear_token,
+        get_gateway_url=api.get_gateway_url_sync,
+        get_session=lambda: session,
+        set_session=set_session,
+        set_heartbeat_interval=lambda seconds: None,
+        fail_pending=lambda reason: None,
+    ))
+    gateway.start(await api.get_gateway_url(), loop)
+    try:
+        await asyncio.wait_for(ready.wait(), GATEWAY_TIMEOUT_SECONDS)
+        await failed.wait()
+    finally:
+        await gateway.async_stop()
+
+
+async def run() -> None:
+    app_id, secret = os.environ.get("QQ_APP_ID"), os.environ.get("QQ_APP_SECRET")
+    if not app_id or not secret:
+        raise SystemExit("请先配置 QQ_APP_ID 和 QQ_APP_SECRET。")
+    admins = set(os.environ.get("QQ_ADMINS", "").lower().split())
+    if not all(re.fullmatch(r"[0-9a-f]{20}", value) for value in admins):
+        raise SystemExit("QQ_ADMINS 应为用空格分隔的本群授权编号。")
+    servers = Servers(Path("data/servers.sqlite3"))
+    api = QQApiClient(app_id=app_id, client_secret=secret)
+    async with httpx.AsyncClient() as client:
+        api.setup(client)
+        try:
+            await listen(api, servers, admins)
+        except (TimeoutError, RuntimeError, httpx.HTTPError):
+            raise SystemExit("QQ 连接失败，请检查应用凭据、IP 白名单和网关权限。") from None
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    asyncio.run(run(Servers(Path("data/servers.sqlite3")), os.environ["ONEBOT_URL"], os.environ["ONEBOT_TOKEN"]))
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("qqbot_agent_sdk").setLevel(logging.WARNING)
+    asyncio.run(run())

@@ -1,40 +1,15 @@
 name: caelia
 services:
-  napcat:
-    image: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:latest}
-    hostname: caelia-qq
-    restart: unless-stopped
-    environment:
-      NAPCAT_UID: 1000
-      NAPCAT_GID: 1000
-      WEBUI_TOKEN: ${WEBUI_TOKEN:?Set WEBUI_TOKEN in .env}
-      ONEBOT_TOKEN: ${ONEBOT_TOKEN:?Set ONEBOT_TOKEN in .env}
-    entrypoint:
-      - bash
-      - -ec
-      - |
-        [[ "$$ONEBOT_TOKEN" =~ ^[a-f0-9]{64}$$ ]]
-        sed "s/\"token\": \"\"/\"token\": \"$$ONEBOT_TOKEN\"/" /app/templates/ws.json > /app/napcat/config/onebot11.json
-        grep -qF "$$ONEBOT_TOKEN" /app/napcat/config/onebot11.json
-        exec bash /app/entrypoint.sh
-    ports:
-      - "127.0.0.1:16099:6099"
-    volumes:
-      - qq:/app/.config/QQ
-      - napcat_config:/app/napcat/config
-    logging:
-      driver: none
-
   bot:
     build:
       context: .
       args:
         PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12-slim}
     restart: unless-stopped
-    depends_on: [napcat]
     environment:
-      ONEBOT_URL: ws://napcat:3001
-      ONEBOT_TOKEN: ${ONEBOT_TOKEN:?Set ONEBOT_TOKEN in .env}
+      QQ_APP_ID: ${QQ_APP_ID:-}
+      QQ_APP_SECRET: ${QQ_APP_SECRET:-}
+      QQ_ADMINS: ${QQ_ADMINS:-}
     read_only: true
     cap_drop: [ALL]
     volumes:
@@ -45,6 +20,4 @@ services:
         max-file: "2"
 
 volumes:
-  qq:
-  napcat_config:
   servers:

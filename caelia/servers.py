@@ -7,7 +7,8 @@ from pathlib import Path
 from .minecraft import Status, parse_address, query
 
 MAX_SERVERS = 8
-MAX_MESSAGE_CHARS = 1500
+# QQ allows five replies per message. Two full server cards fit in one page.
+MAX_MESSAGE_CHARS = 3000
 CACHE_SECONDS = 5
 SERVER_NAME = re.compile(r"[\w.\-·]{1,20}")
 
@@ -68,11 +69,9 @@ class Servers:
             if len(names) >= MAX_SERVERS:
                 return f"每群最多添加 {MAX_SERVERS} 个服务器。"
             db.execute("INSERT INTO servers VALUES (?, ?, ?)", (group, name, address))
-            return f"已添加「{name}」 · {address}\n发送 /server 查看在线情况。"
+            return f"已添加「{name}」。\n发送 /server 查看在线情况。"
 
-    async def manage(self, group: str, role: str, command: str, args: list[str]) -> str:
-        if role not in ("owner", "admin"):
-            return "只有本群群主和管理员可以管理服务器。"
+    async def manage(self, group: str, command: str, args: list[str]) -> str:
         adding = command == "addserver"
         if len(args) != (2 if adding else 1):
             return "用法：/addserver <名称> <IP或域名[:端口]>" if adding else "用法：/delserver <名称>"
@@ -82,7 +81,7 @@ class Servers:
             try:
                 parse_address(args[1])
             except ValueError:
-                return "请填写公网 IP 或域名，可带端口，例如 mc.example.com:25565。"
+                return "请填写公网 IP 或域名，可在冒号后指定端口。"
         result = await asyncio.to_thread(self.change, group, args[0], args[1] if adding else None)
         self.cache.pop(group, None)
         return result
@@ -102,6 +101,6 @@ class Servers:
     async def fetch(self, group: str) -> list[str]:
         servers = await asyncio.to_thread(self.list_servers, group)
         if not servers:
-            return ["本群还没有服务器。\n管理员可发送 /addserver 生存服 mc.example.com 添加。"]
+            return ["本群还没有服务器。\n管理员可发送 /addserver <名称> <地址> 添加。"]
         statuses = await asyncio.gather(*(query(address) for _, address in servers), return_exceptions=True)
         return messages([card(name, address, status) for (name, address), status in zip(servers, statuses)])
