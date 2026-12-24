@@ -47,6 +47,45 @@ class CaeliaTests(unittest.IsolatedAsyncioTestCase):
         await self.send("/delserver 测试服 2", "admin")
         self.assertIn("还没有服务器", (await self.send("/ping"))[0])
 
+    async def test_op_shares_existing_server_and_unshares_without_deleting_it(self):
+        self.servers.roles.bootstrap("10001", admin_id("one", "first"))
+        await self.send("/addserver 测试服 2 mc.example.com", "admin")
+        self.assertIn("还没有服务器", (await self.send("/ping", group="two"))[0])
+        await self.send("/shareserver 测试服 2", "first")
+        with patch("caelia.servers.query", return_value=Status(23, 1, 20, ("Alex",))):
+            page, = await self.send("/ping", group="two")
+            self.assertIn("【共享】测试服 2", page.text)
+            self.servers = Servers(self.path)
+            page, = await self.send("/server", group="new")
+            self.assertIn("mc.example.com", page.text)
+            await self.send("/unshareserver 测试服 2", "first")
+            self.assertIn("还没有服务器", (await self.send("/ping", group="new"))[0])
+        self.assertEqual(self.servers.list_servers("one"), [("测试服 2", "mc.example.com")])
+
+    async def test_admin_cannot_publish_or_remove_shared_server(self):
+        self.servers.roles.bootstrap("10001", admin_id("one", "first"))
+        await self.send("/addserver A mc.example.com", "admin")
+        self.assertIn("仅 OP", (await self.send("/shareserver A", "admin"))[0])
+        self.assertEqual(self.servers.list_servers("two"), [])
+        await self.send("/shareserver A", "first")
+        self.assertIn("仅 OP", (await self.send("/unshareserver A", "admin"))[0])
+        self.assertIn("/unshareserver", (await self.send("/delserver A", "admin"))[0])
+        self.assertEqual(self.servers.list_servers("two"), [("【共享】A", "mc.example.com")])
+
+    async def test_sharing_uses_only_local_records_and_preserves_name_collisions(self):
+        self.servers.roles.bootstrap("10001", admin_id("one", "first"))
+        await self.send(f"/addop 10001 {admin_id('two', 'other')}", "first")
+        await self.send("/addserver A mc.example.com", "admin")
+        self.assertIn("本群没有", (await self.send("/shareserver A", "other", "two"))[0])
+        await self.send("/shareserver A", "first")
+        await self.send("/addserver A local.example.com", "other", "two")
+        self.assertIn("未覆盖", (await self.send("/shareserver A", "other", "two"))[0])
+        self.assertEqual(self.servers.list_servers("two"), [
+            ("【共享】A", "mc.example.com"), ("A", "local.example.com"),
+        ])
+        await self.send("/unshareserver A", "other", "two")
+        self.assertEqual(self.servers.list_servers("two"), [("A", "local.example.com")])
+
     async def test_name_without_address_does_not_save_numeric_suffix(self):
         hint, = await self.send("/addserver 测试服 2", "admin")
         self.assertIn("地址", hint)
@@ -224,6 +263,26 @@ class CaeliaTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(len(f"\n{page.text}") <= 3000 for page in pages))
         self.assertEqual([card.name for page in pages for card in page.cards], [f"测试服 {i}" for i in range(8)])
         self.assertEqual(sum(page.text.count(players[-1]) for page in pages), 8)
+
+    async def test_full_shared_and_group_lists_fit_qq_reply_limit(self):
+        self.servers.roles.bootstrap("10001", admin_id("one", "first"))
+        await self.send(f"/addop 10001 {admin_id('two', 'other')}", "first")
+        for index in range(8):
+            await self.send(f"/addserver S{index} shared.example.com", "first")
+            await self.send(f"/shareserver S{index}", "first")
+            await self.send(f"/addserver L{index} local.example.com", "other", "two")
+        self.assertEqual(len(self.servers.list_servers("one")), 8)
+        self.assertIn("最多共享", (await self.send("/shareserver L0", "other", "two"))[0])
+        players = tuple(f"Player{index:010}" for index in range(64))
+        with patch("caelia.servers.query", return_value=Status(3, 64, 64, players)):
+            pages = await self.send("/ping", group="two")
+        self.assertLessEqual(len(pages), 5)
+        self.assertTrue(all(len(f"\n{page.text}") <= 3000 for page in pages))
+        self.assertEqual(sum(len(page.cards) for page in pages), 16)
+        for page in pages:
+            for card in page.cards:
+                self.assertEqual(card.status.players, players)
+                self.assertIn(card.name, page.text)
 
     async def test_official_group_reply_uses_original_id_and_unique_sequences(self):
         requests = []

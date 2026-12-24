@@ -5,6 +5,7 @@ from contextlib import closing
 from pathlib import Path
 
 ROLE_COMMANDS = {"/addadmin": "admin", "/deladmin": "admin", "/addop": "op", "/delop": "op"}
+SHARE_COMMANDS = {"/shareserver", "/unshareserver"}
 QQ_NUMBER = re.compile(r"[1-9][0-9]{4,11}")
 IDENTITY = re.compile(r"[0-9a-f]{20}")
 
@@ -71,6 +72,8 @@ class Roles:
                 if "op" not in roles:
                     return "仅 OP 可以管理权限。"
                 return change_role(db, command, args)
+            if command in SHARE_COMMANDS and "op" not in roles:
+                return "仅 OP 可以管理全群共享服务器。"
             if not roles and local not in admins:
                 return f"仅限已授权的管理员和 OP。\n你的授权编号：{identity}"
             return None

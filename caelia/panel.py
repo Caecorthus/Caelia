@@ -7,6 +7,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .minecraft import Status
 
+MAX_MESSAGE_CHARS = 3000 - 1  # Reserve the newline after QQ's automatic mention.
 WIDTH = 1000
 MARGIN = 52
 INNER_WIDTH = WIDTH - 2 * MARGIN
@@ -39,14 +40,17 @@ class ServerCard:
         return ""
 
     @property
-    def text(self) -> str:
+    def summary(self) -> str:
         status = self.status
         if status is None:
             return f"⚪ {self.name} · 暂无响应\n{self.address}"
-        return (
-            f"🟢 {self.name} · {status.online}/{status.maximum} 人 · {status.latency_ms} ms\n"
-            f"{self.address}\n玩家 ID：{'、'.join(status.players)}{self.player_note}"
-        )
+        return f"🟢 {self.name} · {status.online}/{status.maximum} 人 · {status.latency_ms} ms\n{self.address}"
+
+    @property
+    def text(self) -> str:
+        if not self.status:
+            return self.summary
+        return f"{self.summary}\n玩家 ID：{'、'.join(self.status.players)}{self.player_note}"
 
 
 @dataclass(frozen=True)
@@ -54,8 +58,15 @@ class Panel:
     cards: tuple[ServerCard, ...]
 
     @property
-    def text(self) -> str:
+    def full_text(self) -> str:
         return "\n\n".join(card.text for card in self.cards)
+
+    @property
+    def text(self) -> str:
+        text = self.full_text
+        if len(text) <= MAX_MESSAGE_CHARS:
+            return text
+        return "\n\n".join(card.summary for card in self.cards) + "\n文字回复过长，已省略玩家 ID。"
 
     @cached_property
     def png(self) -> bytes:

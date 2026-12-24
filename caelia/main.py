@@ -13,9 +13,10 @@ from qqbot_agent_sdk import (
 from qqbot_agent_sdk.dto import RichMediaMessage
 
 from .panel import Panel
-from .roles import ROLE_COMMANDS
+from .roles import ROLE_COMMANDS, SHARE_COMMANDS
 from .servers import Servers
 
+MANAGEMENT_COMMANDS = {"/addserver", "/delserver", "/id", *ROLE_COMMANDS, *SHARE_COMMANDS}
 MAX_COMMAND_CHARS = 320
 GATEWAY_TIMEOUT_SECONDS = 90
 
@@ -32,7 +33,7 @@ async def reply(servers: Servers, admins: set[str], event: dict) -> list[str | P
         if len(args) != 1:
             return ["用法：/pingip <IP或域名[:端口]>"]
         return [await servers.check_ip(group, event["author"]["member_openid"], args[0])]
-    if command not in ("/addserver", "/delserver", "/id") and command not in ROLE_COMMANDS:
+    if command not in MANAGEMENT_COMMANDS:
         return []
     author = event["author"]
     member = author["member_openid"]
@@ -43,7 +44,7 @@ async def reply(servers: Servers, admins: set[str], event: dict) -> list[str | P
     )
     if response is not None:
         return [response]
-    return [await servers.manage(group, command[1:], args)]
+    return [await servers.manage(group, command, args)]
 
 
 async def send_panel(api: QQApiClient, group: str, msg_id: str, seq: int, panel: Panel) -> None:
