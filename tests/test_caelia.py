@@ -163,7 +163,8 @@ class CaeliaTests(unittest.IsolatedAsyncioTestCase):
             image.verify()
         self.assertEqual(upload, {"file_type": 1, "srv_send_msg": False})
         self.assertEqual(sent, ("/v2/groups/one/messages", {
-            "msg_type": 7, "media": {"file_info": "image-token"}, "msg_id": "message-id", "msg_seq": 1,
+            "content": "\n", "msg_type": 7, "media": {"file_info": "image-token"},
+            "msg_id": "message-id", "msg_seq": 1,
         }))
 
     async def test_upload_failure_reuses_query_for_text_reply(self):

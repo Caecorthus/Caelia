@@ -54,7 +54,8 @@ async def send_panel(api: QQApiClient, group: str, msg_id: str, seq: int, panel:
     if not isinstance(token, str) or not token:
         raise RuntimeError("QQ 未返回图片凭据")
     message = MessageToCreate(
-        msg_type=QQMessageType.RICH_MEDIA, media=MediaInfo(file_info=token), msg_id=msg_id, msg_seq=seq
+        content="\n", msg_type=QQMessageType.RICH_MEDIA, media=MediaInfo(file_info=token),
+        msg_id=msg_id, msg_seq=seq,
     )
     await api.post_group_message(group, message)
 
