@@ -108,8 +108,7 @@ def decode_status(payload: bytes, latency_ms: int) -> Status:
     return Status(latency_ms, online, maximum, tuple(names))
 
 
-async def query(address: str) -> Status:
-    host, requested_port = parse_address(address)
+async def query(host: str, requested_port: int | None) -> Status:
     async with asyncio.timeout(TIMEOUT_SECONDS):
         ip, port = await endpoint(host, requested_port)
         reader, writer = await asyncio.open_connection(ip, port)

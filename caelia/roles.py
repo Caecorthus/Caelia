@@ -1,0 +1,92 @@
+import hashlib
+import re
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+ROLE_COMMANDS = {"/addadmin": "admin", "/deladmin": "admin", "/addop": "op", "/delop": "op"}
+QQ_NUMBER = re.compile(r"[1-9][0-9]{4,11}")
+IDENTITY = re.compile(r"[0-9a-f]{20}")
+
+
+def admin_id(group: str, member: str) -> str:
+    # Public identifier, not a credential. Only trust IDs computed from QQ events.
+    return hashlib.sha256(f"{group}:{member}".encode()).hexdigest()[:20]
+
+
+class Roles:
+    def __init__(self, path: Path):
+        self.path = path
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript(
+                "CREATE TABLE IF NOT EXISTS identities (identity TEXT PRIMARY KEY, qq TEXT NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS roles (qq TEXT, role TEXT, PRIMARY KEY(qq, role));"
+            )
+
+    def bootstrap(self, qq: str, identity: str) -> None:
+        if not QQ_NUMBER.fullmatch(qq) or not IDENTITY.fullmatch(identity):
+            raise ValueError("Invalid QQ number or identity")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM roles WHERE role = 'op'").fetchone():
+                raise ValueError("An OP already exists")
+            db.execute("INSERT INTO identities VALUES (?, ?)", (identity, qq))
+            db.execute("INSERT INTO roles VALUES (?, 'op')", (qq,))
+
+    def authorize(self, local: str, union: str | None, command: str, args: list[str], admins: set[str]) -> str | None:
+        identity = admin_id("union", union) if union else local
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            accounts = db.execute(
+                "SELECT DISTINCT qq FROM identities WHERE identity IN (?, ?)", (local, identity)
+            ).fetchall()
+            if len(accounts) > 1:
+                return "本群编号和跨群身份绑定冲突，请联系部署者核实。"
+            roles = set()
+            if accounts:
+                qq = accounts[0][0]
+                if union:
+                    db.execute("INSERT OR IGNORE INTO identities VALUES (?, ?)", (identity, qq))
+                roles = {row[0] for row in db.execute("SELECT role FROM roles WHERE qq = ?", (qq,))}
+            if command == "/id":
+                label = "OP" if "op" in roles else "管理员" if roles or local in admins else "成员"
+                scope = "跨群" if union else "本群"
+                return f"Caelia · {label}\n{scope}授权编号：{identity}"
+            if command in ROLE_COMMANDS:
+                if "op" not in roles:
+                    return "仅 OP 可以管理权限。"
+                return change_role(db, command, args)
+            if not roles and local not in admins:
+                return f"仅限已授权的管理员和 OP。\n你的授权编号：{identity}"
+            return None
+
+
+def change_role(db: sqlite3.Connection, command: str, args: list[str]) -> str:
+    adding = command.startswith("/add")
+    if len(args) not in ((1, 2) if adding else (1,)) or not QQ_NUMBER.fullmatch(args[0]):
+        return f"用法：{command} <QQ号>" + (" [授权编号]" if adding else "")
+    qq, role = args[0], ROLE_COMMANDS[command]
+    label = "OP" if role == "op" else "管理员"
+    if adding:
+        if len(args) == 2:
+            identity = args[1].lower()
+            if not IDENTITY.fullmatch(identity):
+                return "授权编号格式不正确，请让对方发送 /id。"
+            owner = db.execute("SELECT qq FROM identities WHERE identity = ?", (identity,)).fetchone()
+            if owner and owner[0] != qq:
+                return "该编号已绑定其他 QQ 号，未更改权限。"
+            if not owner and role == "admin" and db.execute(
+                "SELECT 1 FROM roles WHERE qq = ? AND role = 'op'", (qq,)
+            ).fetchone():
+                return "该账号已有 OP 权限，绑定新身份请使用 /addop。"
+            db.execute("INSERT OR IGNORE INTO identities VALUES (?, ?)", (identity, qq))
+        if not db.execute("SELECT 1 FROM identities WHERE qq = ?", (qq,)).fetchone():
+            return f"首次授权请核实对方的 /id 回复，再发送 {command} {qq} <授权编号>。"
+        db.execute("INSERT OR IGNORE INTO roles VALUES (?, ?)", (qq, role))
+        return f"已为 {qq} 授予{label}权限，所有已绑定群生效。"
+    if not db.execute("SELECT 1 FROM roles WHERE qq = ? AND role = ?", (qq, role)).fetchone():
+        return f"{qq} 没有单独授予的{label}权限。"
+    if role == "op" and not db.execute("SELECT 1 FROM roles WHERE role = 'op' AND qq != ?", (qq,)).fetchone():
+        return "不能移除最后一位 OP。"
+    db.execute("DELETE FROM roles WHERE qq = ? AND role = ?", (qq, role))
+    return f"已撤销 {qq} 的{label}权限，所有已绑定群生效。"

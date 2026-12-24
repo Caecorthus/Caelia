@@ -1,42 +1,62 @@
 import asyncio
-import hashlib
 import logging
 import os
 import re
 import sqlite3
+from base64 import b64encode
 from pathlib import Path
 
 import httpx
-from qqbot_agent_sdk import MessageToCreate, QQApiClient, QQWebSocket, WSCallbacks
+from qqbot_agent_sdk import (
+    MEDIA_TYPE_IMAGE, MediaInfo, MessageToCreate, QQApiClient, QQMessageType, QQWebSocket, WSCallbacks,
+)
+from qqbot_agent_sdk.dto import RichMediaMessage
 
+from .panel import Panel
+from .roles import ROLE_COMMANDS, admin_id
 from .servers import Servers
 
 MAX_COMMAND_CHARS = 320
 GATEWAY_TIMEOUT_SECONDS = 90
 
 
-def admin_id(group: str, member: str) -> str:
-    # Public identifier only. Grants come exclusively from the operator's allowlist.
-    return hashlib.sha256(f"{group}:{member}".encode()).hexdigest()[:20]
-
-
-async def reply(servers: Servers, admins: set[str], event: dict) -> list[str]:
+async def reply(servers: Servers, admins: set[str], event: dict) -> list[str | Panel]:
     text = event.get("content", "").strip()
     if not text.startswith("/") or len(text) > MAX_COMMAND_CHARS:
         return []
     command, *args = text.split()
     group = event["group_openid"]
-    if command == "/server":
-        return ["用法：/server"] if args else await servers.report(group)
-    if command not in ("/addserver", "/delserver"):
+    if command in ("/ping", "/server"):
+        return ["用法：/ping"] if args else await servers.report(group)
+    if command == "/pingip":
+        if len(args) != 1:
+            return ["用法：/pingip <IP或域名[:端口]>"]
+        return [await servers.check_ip(group, event["author"]["member_openid"], args[0])]
+    if command not in ("/addserver", "/delserver", "/id") and command not in ROLE_COMMANDS:
         return []
-    member = event["author"]["member_openid"]
+    author = event["author"]
+    member = author["member_openid"]
     if not group or not member:
         return []
-    identity = admin_id(group, member)
-    if identity not in admins:
-        return [f"仅限本群已授权的管理员。\n你的本群授权编号：{identity}"]
+    response = await asyncio.to_thread(
+        servers.roles.authorize, admin_id(group, member), author.get("union_openid"), command, args, admins
+    )
+    if response is not None:
+        return [response]
     return [await servers.manage(group, command[1:], args)]
+
+
+async def send_panel(api: QQApiClient, group: str, msg_id: str, seq: int, panel: Panel) -> None:
+    data = await asyncio.to_thread(lambda: b64encode(panel.png).decode("ascii"))
+    upload = RichMediaMessage(file_type=MEDIA_TYPE_IMAGE, file_data=data, srv_send_msg=False)
+    result = await api.upload_group_file(group, upload)
+    token = result.get("file_info")
+    if not isinstance(token, str) or not token:
+        raise RuntimeError("QQ 未返回图片凭据")
+    message = MessageToCreate(
+        msg_type=QQMessageType.RICH_MEDIA, media=MediaInfo(file_info=token), msg_id=msg_id, msg_seq=seq
+    )
+    await api.post_group_message(group, message)
 
 
 async def handle(api: QQApiClient, servers: Servers, admins: set[str], event_type: str, event: dict) -> None:
@@ -50,10 +70,18 @@ async def handle(api: QQApiClient, servers: Servers, admins: set[str], event_typ
     except sqlite3.Error:
         logging.exception("无法读写服务器列表")
         pages = ["暂时无法读写服务器列表，请稍后再试。"]
+    group = event["group_openid"]
     for seq, page in enumerate(pages, start=1):
-        message = MessageToCreate(content=page, msg_id=event["id"], msg_seq=seq)
+        if isinstance(page, Panel):
+            try:
+                await send_panel(api, group, event["id"], seq, page)
+                continue
+            except (OSError, ValueError, RuntimeError, httpx.HTTPError):
+                logging.warning("状态图生成或发送失败，改用文字回复")
+                page = page.text
+        message = MessageToCreate(content=f"\n{page}", msg_id=event["id"], msg_seq=seq)
         try:
-            await api.post_group_message(event["group_openid"], message)
+            await api.post_group_message(group, message)
         except (RuntimeError, httpx.HTTPError):
             logging.error("QQ 群回复失败，请检查消息 URL 配置、平台权限和网络")
             return

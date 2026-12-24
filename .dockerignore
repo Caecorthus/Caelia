@@ -2,4 +2,5 @@
 !requirements.txt
 !caelia/
 !caelia/*.py
+!caelia/*.png
 **/__pycache__/
